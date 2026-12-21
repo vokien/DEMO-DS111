@@ -1,0 +1,59 @@
+name: 24h Crawl & Data Sync
+
+on:
+  schedule:
+    # Chạy tự động mỗi 24 giờ lúc 00:00 giờ Việt Nam (17:00 UTC)
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: "Số trang catalog mới nhất cần quét (mặc định 20)"
+        required: false
+        default: "20"
+      verify_limit:
+        description: "Số tin cũ kiểm tra gỡ bài mỗi lần chạy (0 = tắt, -1 = hết)"
+        required: false
+        default: "200"
+
+permissions:
+  contents: write
+
+jobs:
+  crawl-and-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run 24h incremental crawl (Insert / Update / Delete)
+        run: |
+          python crawler/sync_listings.py \
+            --pages "${{ github.event.inputs.pages || '20' }}" \
+            --verify-limit "${{ github.event.inputs.verify_limit || '200' }}" \
+            --min-delay 1.5 \
+            --max-delay 3.5
+
+      - name: Commit and push updated data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.com"
+          git add data/listings_master.csv data/sync_state.json data/sync_status.json data/dashboard_data.json
+          if git diff --cached --quiet; then
+            echo "Không có thay đổi dữ liệu mới."
+          else
+            git commit -m "chore(data): 24h incremental crawl sync"
+            git push origin HEAD:main
+          fi
