@@ -6,7 +6,7 @@ joblib>=1.4.2
 xgboost==3.4.1
 lightgbm>=4.5.0
 curl_cffi>=0.7.0
-scrapling>=0.2.9
+scrapling[fetchers]>=0.5.1
 parsel>=1.9.0
 tenacity>=8.2.3
 pyarrow>=16.0.0

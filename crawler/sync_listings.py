@@ -1,6 +1,7 @@
 """Đồng bộ dữ liệu bất động sản theo chu kỳ 24h: INSERT / UPDATE / DELETE."""
 
 import argparse
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -157,6 +158,8 @@ def run_sync(
     min_delay: float = 1.5,
     max_delay: float = 3.5,
     fetcher: Any = None,
+    stealth_fetcher: Any = None,
+    enable_stealth_fallback: Optional[bool] = None,
     master_path: Path = MASTER_PATH,
     state_path: Path = SYNC_STATE_PATH,
     status_path: Path = SYNC_STATUS_PATH,
@@ -195,114 +198,139 @@ def run_sync(
     blocked_verify = False
     skipped_unsupported = 0
 
-    # PHA 1: Quét các trang catalog mới nhất để INSERT & UPDATE
-    for page in range(1, pages + 1):
-        if page > 1 and max_delay > 0:
-            sc.apply_rate_limit(min_delay, max_delay)
-        cards, is_blocked = sc.extract_catalog_cards(page=page, fetcher=fetcher)
-        if is_blocked:
-            blocked_catalog = True
-            break
-        if not cards:
-            break
+    use_fallback = (
+        enable_stealth_fallback
+        if enable_stealth_fallback is not None
+        else (stealth_fetcher is not None or fetcher is None)
+    )
+    if not use_fallback:
+        stealth_ctx = nullcontext(None)
+    elif stealth_fetcher is not None:
+        stealth_ctx = sc.use_shared_stealth_fetcher(stealth_fetcher)
+    else:
+        stealth_ctx = sc.use_shared_stealth_fetcher()
 
-        for card in cards:
-            lid_str = str(card["listing_id"])
-            if not lid_str.isdigit():
-                continue
-            lid = int(lid_str)
-            seen_in_catalog.add(lid_str)
-            existing = records_by_id.get(lid)
-            prev_st = items_state.get(lid_str, {})
-            prev_card_hash = prev_st.get("card_hash", "")
+    with stealth_ctx as active_stealth:
+        # PHA 1: Quét các trang catalog mới nhất để INSERT & UPDATE
+        for page in range(1, pages + 1):
+            if page > 1 and max_delay > 0:
+                sc.apply_rate_limit(min_delay, max_delay)
+            cards, is_blocked = sc.extract_catalog_cards(
+                page=page, fetcher=fetcher, stealth_fetcher=active_stealth
+            )
+            if is_blocked:
+                blocked_catalog = True
+                break
+            if not cards:
+                break
 
-            if existing is None:
-                # Bản ghi thực sự mới -> cào chi tiết và INSERT
-                if max_delay > 0:
-                    sc.apply_rate_limit(min_delay, max_delay)
-                details = sc.extract_property_details(card["url"], fetcher=fetcher)
-                details["Mã tin"] = lid
-                clean_df = _preprocess_details_row(details, valid_qhs, valid_types)
-                if clean_df is None:
-                    skipped_unsupported += 1
+            for card in cards:
+                lid_str = str(card["listing_id"])
+                if not lid_str.isdigit():
                     continue
-                preds = mp.predict_batch(clean_df, _get_artifacts())[0]
-                row_dict = _format_master_row(
-                    clean_df, preds, sync_action="inserted", now_iso=now_iso, existing_order=0
-                )
-                records_by_id[lid] = row_dict
-                items_state[lid_str] = {
-                    "card_hash": card["card_hash"],
-                    "detail_hash": compute_detail_hash(details),
-                    "last_seen_at": now_iso,
-                    "last_verified_at": now_iso,
-                }
-                added_ids.append(lid)
-            else:
-                # Bản ghi đã có -> chỉ fetch detail khi card_hash thay đổi (hoặc ép làm mới)
-                card_changed = bool(
-                    refresh_all_cards
-                    or (card["card_hash"] and prev_card_hash and card["card_hash"] != prev_card_hash)
-                    or (card["card_hash"] and not prev_card_hash)
-                )
-                items_state.setdefault(lid_str, {})["last_seen_at"] = now_iso
-                items_state[lid_str]["last_verified_at"] = now_iso
+                lid = int(lid_str)
+                seen_in_catalog.add(lid_str)
+                existing = records_by_id.get(lid)
+                prev_st = items_state.get(lid_str, {})
+                prev_card_hash = prev_st.get("card_hash", "")
 
-                if card_changed:
+                if existing is None:
+                    # Bản ghi thực sự mới -> cào chi tiết và INSERT
                     if max_delay > 0:
                         sc.apply_rate_limit(min_delay, max_delay)
-                    details = sc.extract_property_details(card["url"], fetcher=fetcher)
-                    details["Mã tin"] = lid
-                    new_detail_hash = compute_detail_hash(details)
-                    old_detail_hash = prev_st.get("detail_hash") or compute_detail_hash(existing)
-                    if new_detail_hash != old_detail_hash:
-                        clean_df = _preprocess_details_row(details, valid_qhs, valid_types)
-                        if clean_df is not None:
-                            preds = mp.predict_batch(clean_df, _get_artifacts())[0]
-                            row_dict = _format_master_row(
-                                clean_df,
-                                preds,
-                                sync_action="updated",
-                                now_iso=now_iso,
-                                existing_order=int(existing.get("display_order", 10)),
-                            )
-                            records_by_id[lid] = row_dict
-                            items_state[lid_str]["detail_hash"] = new_detail_hash
-                            updated_ids.append(lid)
-                    items_state[lid_str]["card_hash"] = card["card_hash"]
-
-    # PHA 2: Kiểm tra xoay vòng các tin cũ / hết hạn để DELETE nếu đã bị gỡ
-    # Nếu Pha 1 đã bị chặn Cloudflare/403 thì bỏ qua Pha 2 để tránh xóa nhầm
-    checked_count = 0
-    if not blocked_catalog:
-        updated_master_tmp = pd.DataFrame(list(records_by_id.values()))
-        verify_targets = _select_verify_candidates(
-            updated_master_tmp, state, seen_in_catalog, verify_limit, today_str
-        )
-        for lid, url in verify_targets:
-            if checked_count > 0 and max_delay > 0:
-                sc.apply_rate_limit(min_delay, max_delay)
-            status = sc.verify_listing_status(url, fetcher=fetcher)
-            checked_count += 1
-            lid_str = str(lid)
-            if status == "blocked":
-                blocked_verify = True
-                break
-            if status == "removed":
-                removed = records_by_id.pop(lid, None)
-                if removed is not None:
-                    deleted_ids.append(lid)
-                    items_state.pop(lid_str, None)
-                    state.setdefault("deleted_history", []).append(
-                        {
-                            "id": lid,
-                            "title": str(removed.get("Tiêu đề") or "")[:80],
-                            "deleted_at": now_iso,
-                            "reason": "removed_from_website",
-                        }
+                    details = sc.extract_property_details(
+                        card["url"], fetcher=fetcher, stealth_fetcher=active_stealth
                     )
-            else:
-                items_state.setdefault(lid_str, {})["last_verified_at"] = now_iso
+                    details["Mã tin"] = lid
+                    clean_df = _preprocess_details_row(details, valid_qhs, valid_types)
+                    if clean_df is None:
+                        skipped_unsupported += 1
+                        continue
+                    preds = mp.predict_batch(clean_df, _get_artifacts())[0]
+                    row_dict = _format_master_row(
+                        clean_df, preds, sync_action="inserted", now_iso=now_iso, existing_order=0
+                    )
+                    records_by_id[lid] = row_dict
+                    items_state[lid_str] = {
+                        "card_hash": card["card_hash"],
+                        "detail_hash": compute_detail_hash(details),
+                        "last_seen_at": now_iso,
+                        "last_verified_at": now_iso,
+                    }
+                    added_ids.append(lid)
+                else:
+                    # Bản ghi đã có -> chỉ fetch detail khi card_hash thay đổi (hoặc ép làm mới)
+                    card_changed = bool(
+                        refresh_all_cards
+                        or (card["card_hash"] and prev_card_hash and card["card_hash"] != prev_card_hash)
+                        or (card["card_hash"] and not prev_card_hash)
+                    )
+                    items_state.setdefault(lid_str, {})["last_seen_at"] = now_iso
+                    items_state[lid_str]["last_verified_at"] = now_iso
+
+                    if card_changed:
+                        if max_delay > 0:
+                            sc.apply_rate_limit(min_delay, max_delay)
+                        details = sc.extract_property_details(
+                            card["url"], fetcher=fetcher, stealth_fetcher=active_stealth
+                        )
+                        details["Mã tin"] = lid
+                        new_detail_hash = compute_detail_hash(details)
+                        old_detail_hash = prev_st.get("detail_hash") or compute_detail_hash(existing)
+                        if new_detail_hash != old_detail_hash:
+                            clean_df = _preprocess_details_row(details, valid_qhs, valid_types)
+                            if clean_df is not None:
+                                preds = mp.predict_batch(clean_df, _get_artifacts())[0]
+                                row_dict = _format_master_row(
+                                    clean_df,
+                                    preds,
+                                    sync_action="updated",
+                                    now_iso=now_iso,
+                                    existing_order=int(existing.get("display_order", 10)),
+                                )
+                                records_by_id[lid] = row_dict
+                                items_state[lid_str]["detail_hash"] = new_detail_hash
+                                updated_ids.append(lid)
+                        items_state[lid_str]["card_hash"] = card["card_hash"]
+
+        # PHA 2: Kiểm tra xoay vòng các tin cũ / hết hạn để DELETE nếu đã bị gỡ
+        # Nếu Pha 1 đã bị chặn Cloudflare/403 thì bỏ qua Pha 2 để tránh xóa nhầm
+        checked_count = 0
+        if not blocked_catalog:
+            updated_master_tmp = pd.DataFrame(list(records_by_id.values()))
+            verify_targets = _select_verify_candidates(
+                updated_master_tmp, state, seen_in_catalog, verify_limit, today_str
+            )
+            for lid, url in verify_targets:
+                if checked_count > 0 and max_delay > 0:
+                    sc.apply_rate_limit(min_delay, max_delay)
+                status = sc.verify_listing_status(
+                    url, fetcher=fetcher, stealth_fetcher=active_stealth
+                )
+                checked_count += 1
+                lid_str = str(lid)
+                if status == "blocked":
+                    blocked_verify = True
+                    break
+                if status == "removed":
+                    removed = records_by_id.pop(lid, None)
+                    if removed is not None:
+                        deleted_ids.append(lid)
+                        items_state.pop(lid_str, None)
+                        state.setdefault("deleted_history", []).append(
+                            {
+                                "id": lid,
+                                "title": str(removed.get("Tiêu đề") or "")[:80],
+                                "deleted_at": now_iso,
+                                "reason": "removed_from_website",
+                            }
+                        )
+                else:
+                    items_state.setdefault(lid_str, {})["last_verified_at"] = now_iso
+
+        stealth_used = bool(active_stealth is not None and getattr(active_stealth, "used_count", 0) > 0)
+        stealth_requests = int(getattr(active_stealth, "used_count", 0) or 0)
+        stealth_mode = str(getattr(active_stealth, "mode", "disabled") or "disabled")
 
     state["deleted_history"] = state.get("deleted_history", [])[-200:]
     state["last_run_utc"] = now_iso
@@ -330,6 +358,9 @@ def run_sync(
         "verified_checked": checked_count,
         "skipped_unsupported": skipped_unsupported,
         "active_count": len(records_by_id),
+        "stealth_fallback_used": stealth_used,
+        "stealth_requests": stealth_requests,
+        "stealth_mode": stealth_mode,
         "use_runtime_today": bool(added_ids or updated_ids or deleted_ids),
         "note": note,
     }
@@ -355,6 +386,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-delay", type=float, default=3.5)
     parser.add_argument("--dry-run", action="store_true", help="Chạy thử không ghi file")
     parser.add_argument("--refresh-all-cards", action="store_true", help="Ép kiểm tra lại các card trùng lặp")
+    parser.add_argument(
+        "--no-stealth-fallback",
+        action="store_true",
+        help="Tắt fallback sang StealthySession/StealthyFetcher khi gặp Challenge JS",
+    )
     args = parser.parse_args(argv)
 
     res = run_sync(
@@ -362,6 +398,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         verify_limit=args.verify_limit,
         min_delay=args.min_delay,
         max_delay=args.max_delay,
+        enable_stealth_fallback=not args.no_stealth_fallback,
         dry_run=args.dry_run,
         refresh_all_cards=args.refresh_all_cards,
     )

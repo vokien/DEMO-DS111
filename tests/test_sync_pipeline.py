@@ -265,3 +265,234 @@ def test_cloudflare_403_never_deletes_records(tmp_path: Path, monkeypatch):
     assert summary["status"] == "blocked_by_cloudflare"
     assert summary["deleted"] == 0
     assert summary["active_count"] == 4
+
+
+class _FakeStealthResponse:
+    """Giả lập Scrapling Response thực tế: .html_content đầy đủ, .text rỗng."""
+
+    def __init__(self, html: str, status: int = 200, url: str = ""):
+        self._sel = Selector(html)
+        self.status = status
+        self.html_content = html
+        self.body = html.encode("utf-8")
+        self.text = ""
+        self.url = url
+
+    def css(self, query: str):
+        return self._sel.css(query)
+
+
+def test_js_challenge_triggers_shared_stealth_session_fallback(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sl.sc.time, "sleep", lambda _: None)
+    ids, df, tmp_master, tmp_state = _seed_workspace(tmp_path)
+    tmp_status = tmp_path / "sync_status.json"
+    tmp_json = tmp_path / "dashboard_data.json"
+
+    upd_id = ids[0]
+    del_id = ids[1]
+    upd_url = str(df.iloc[0]["Link"]).split("?")[0]
+    del_url = str(df.iloc[1]["Link"]).split("?")[0]
+    keep_url_unchanged = str(df.iloc[2]["Link"]).split("?")[0]
+    keep_url_active = str(df.iloc[3]["Link"]).split("?")[0]
+    new_id = 88776655
+    new_href = f"/ban-nha-rieng-phuong-tan-quy-quan-7-pr{new_id}"
+    catalog_url = "https://batdongsan.com.vn/ban-nha-dat-tp-hcm?avrs=1"
+
+    unchanged_card_hash = sl.sc.compute_fields_hash(
+        ["Tựa gốc không đổi", "8 tỷ", "60 m²", "Quận 7"]
+    )
+    st = sl.load_sync_state(tmp_state)
+    st["items"][str(ids[2])]["card_hash"] = unchanged_card_hash
+    sl.save_sync_state(st, tmp_state)
+
+    # HTTP chính trả Challenge JS ở trang catalog đầu tiên
+    challenge_html = "<html><title>Just a moment...</title><body>cf-chl challenge-platform</body></html>"
+    primary_routes = {
+        catalog_url: (403, catalog_url, challenge_html),
+    }
+
+    stealth_routes = {
+        catalog_url: (
+            200,
+            catalog_url,
+            _catalog_html(
+                [
+                    (new_href, "Nhà fallback stealth", "10,2 tỷ", "80 m²"),
+                    (upd_url, "Giá cập nhật qua stealth", "21,5 tỷ", "95 m²"),
+                    (keep_url_unchanged, "Tựa gốc không đổi", "8 tỷ", "60 m²"),
+                ]
+            ),
+        ),
+        f"https://batdongsan.com.vn{new_href}": (
+            200,
+            f"https://batdongsan.com.vn{new_href}",
+            _detail_html(
+                "Nhà fallback stealth",
+                "Đường 15, Phường Tân Quy, Quận 7, Hồ Chí Minh",
+                "10,2 tỷ",
+                "80 m²",
+            ),
+        ),
+        upd_url: (
+            200,
+            upd_url,
+            _detail_html(
+                "Giá cập nhật qua stealth",
+                "Phường Phú Mỹ, Quận 7, Hồ Chí Minh",
+                "21,5 tỷ",
+                "95 m²",
+            ),
+        ),
+        del_url: (404, del_url, "<html><body>Tin đăng không tồn tại</body></html>"),
+        keep_url_active: (
+            200,
+            keep_url_active,
+            _detail_html(
+                "Tin còn sống",
+                "Phường Tân Hưng, Quận 7, Hồ Chí Minh",
+                "11 tỷ",
+                "80 m²",
+            ),
+        ),
+    }
+
+    lifecycle = {"starts": 0, "closes": 0, "fetched_urls": []}
+
+    class _FakeStealthSession:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def start(self):
+            lifecycle["starts"] += 1
+
+        def fetch(self, url: str, **kwargs):
+            lifecycle["fetched_urls"].append(url)
+            base = url.split("?")[0]
+            status, final_url, html = stealth_routes.get(
+                url,
+                stealth_routes.get(
+                    base, (404, base, "<html><body>Tin đăng không tồn tại</body></html>")
+                ),
+            )
+            return _FakeStealthResponse(html=html, status=status, url=final_url or url)
+
+        def close(self):
+            lifecycle["closes"] += 1
+
+    shared_stealth = sl.sc.SharedStealthFetcher(session_cls=_FakeStealthSession)
+    summary = sl.run_sync(
+        pages=1,
+        verify_limit=10,
+        min_delay=0,
+        max_delay=0,
+        fetcher=_MockFetcher(primary_routes),
+        stealth_fetcher=shared_stealth,
+        enable_stealth_fallback=True,
+        master_path=tmp_master,
+        state_path=tmp_state,
+        status_path=tmp_status,
+        dashboard_json_path=tmp_json,
+    )
+
+    # Phải mở đúng 1 phiên StealthySession dùng chung và đóng gọn sau khi sync xong
+    assert lifecycle["starts"] == 1
+    assert lifecycle["closes"] == 1
+    assert summary["stealth_fallback_used"] is True
+    assert summary["stealth_mode"] == "session"
+    assert summary["stealth_requests"] == len(lifecycle["fetched_urls"]) == 5
+    assert summary["status"] == "ok"
+    assert summary["added"] == 1
+    assert summary["updated"] == 1
+    assert summary["deleted"] == 1
+    assert new_id in summary["added_ids"]
+    assert upd_id in summary["updated_ids"]
+    assert del_id in summary["deleted_ids"]
+
+
+def test_stealth_fallback_one_shot_when_no_session_context(tmp_path: Path):
+    calls = []
+
+    class _ChallengeFetcher:
+        def get(self, url: str, **kwargs):
+            return _FakePage(
+                html="<html><body>Enable JavaScript and cookies to continue</body></html>",
+                status=200,
+                url=url,
+            )
+
+    class _OneShotStealthFetcher:
+        @classmethod
+        def fetch(cls, url: str, **kwargs):
+            calls.append((url, kwargs))
+            return _FakeStealthResponse(
+                html="<html><body><h1 class='re__pr-title'>OK</h1></body></html>",
+                status=200,
+                url=url,
+            )
+
+    shared = sl.sc.SharedStealthFetcher(
+        session_cls=None,
+        fetcher_cls=_OneShotStealthFetcher,
+    )
+    resp = sl.sc.fetch_page_with_retry(
+        "https://batdongsan.com.vn/test-pr123",
+        fetcher_override=_ChallengeFetcher(),
+        stealth_fetcher=shared,
+        enable_stealth_fallback=True,
+    )
+    assert len(calls) == 1
+    assert shared.mode == "one_shot"
+    assert resp.css("h1::text").get() == "OK"
+
+
+def test_stealth_fallback_still_blocked_never_deletes_records(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(sl.sc.time, "sleep", lambda _: None)
+    _, _, tmp_master, tmp_state = _seed_workspace(tmp_path)
+    tmp_status = tmp_path / "sync_status.json"
+    tmp_json = tmp_path / "dashboard_data.json"
+    catalog_url = "https://batdongsan.com.vn/ban-nha-dat-tp-hcm?avrs=1"
+
+    class _StillBlockedSession:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def start(self):
+            pass
+
+        def fetch(self, url: str, **kwargs):
+            return _FakeStealthResponse(
+                html="<html><title>Attention Required!</title><body>Verify you are human</body></html>",
+                status=403,
+                url=url,
+            )
+
+        def close(self):
+            pass
+
+    blocked_http = _MockFetcher(
+        {catalog_url: (403, catalog_url, "<html><title>Just a moment...</title></html>")}
+    )
+    shared = sl.sc.SharedStealthFetcher(
+        session_cls=_StillBlockedSession,
+        fetcher_cls=None,
+    )
+
+    summary = sl.run_sync(
+        pages=1,
+        verify_limit=10,
+        min_delay=0,
+        max_delay=0,
+        fetcher=blocked_http,
+        stealth_fetcher=shared,
+        enable_stealth_fallback=True,
+        master_path=tmp_master,
+        state_path=tmp_state,
+        status_path=tmp_status,
+        dashboard_json_path=tmp_json,
+    )
+
+    assert summary["stealth_fallback_used"] is True
+    assert summary["stealth_mode"] == "session"
+    assert summary["status"] == "blocked_by_cloudflare"
+    assert summary["deleted"] == 0
+    assert summary["active_count"] == 4

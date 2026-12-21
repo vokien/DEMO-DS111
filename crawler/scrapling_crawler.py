@@ -31,6 +31,8 @@ Key Capabilities:
        - Guaranteed final session summary via `finally:` block with `stop_reason`.
 """
 
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -108,7 +110,18 @@ def _resolve_project_path(path: Union[str, Path]) -> Path:
     return (PROJECT_ROOT / p).resolve()
 
 _SCRAPLING_IMPORT_ERROR = None
+_SCRAPLING_STEALTH_IMPORT_ERROR = None
 Fetcher = None
+StealthyFetcher = None
+StealthySession = None
+
+try:
+    from scrapling.fetchers import StealthyFetcher, StealthySession
+except Exception as _stealth_err1:
+    try:
+        from scrapling import StealthyFetcher, StealthySession
+    except Exception as _stealth_err2:
+        _SCRAPLING_STEALTH_IMPORT_ERROR = _stealth_err2 or _stealth_err1
 
 # Priority 1: High-resilience curl_cffi with Chrome TLS Impersonation (Bypasses Cloudflare & HTTP 403 WAF)
 try:
@@ -652,43 +665,197 @@ def _log_retry_attempt(retry_state) -> None:
     )
 
 
-@retry(
-    stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
-    wait=wait_exponential(multiplier=1.0, min=2.0, max=20.0) + wait_random(0, 2.0),
-    retry=retry_if_exception_type(
-        (RetryableHTTPError, ConnectionError, TimeoutError, OSError)
-    ),
-    reraise=True,
-    before_sleep=_log_retry_attempt,
-)
-def fetch_page_with_retry(
-    url: str,
-    headers: Optional[Dict[str, str]] = None,
-    fetcher_override: Any = None,
-) -> Any:
-    """
-    Fetch a web page with max 4 attempts, exponential backoff + random jitter.
-    Retries on network errors and HTTP status 403/429/5xx with explicit 20s timeout.
-    """
-    fetcher = fetcher_override or Fetcher
-    if fetcher is None:
-        raise RuntimeError("Scrapling is not installed (pip install scrapling) and no fetcher was provided.")
-    req_headers = headers or get_random_headers()
+_UNSET = object()
 
+
+class _JSChallengeDetected(Exception):
+    """Nội bộ: đánh dấu HTTP response trả về Challenge JS để chuyển ngay sang fallback."""
+
+    def __init__(self, response: Any):
+        super().__init__("JS Challenge detected in HTTP response")
+        self.response = response
+
+
+class SharedStealthFetcher:
+    """Quản lý 1 phiên StealthySession dùng chung (lazy init), fallback sang StealthyFetcher."""
+
+    def __init__(
+        self,
+        session_cls: Any = _UNSET,
+        fetcher_cls: Any = _UNSET,
+        headless: bool = True,
+        disable_resources: bool = False,
+        network_idle: bool = True,
+        timeout_ms: int = 30000,
+        wait_ms: int = 1000,
+        sticky: bool = True,
+        session_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.session_cls = StealthySession if session_cls is _UNSET else session_cls
+        self.fetcher_cls = StealthyFetcher if fetcher_cls is _UNSET else fetcher_cls
+        self.headless = headless
+        self.disable_resources = disable_resources
+        self.network_idle = network_idle
+        self.timeout_ms = timeout_ms
+        self.wait_ms = wait_ms
+        self.sticky = sticky
+        self.session_kwargs = dict(session_kwargs or {})
+
+        self._session: Any = None
+        self._enter_depth = 0
+        self.engaged = False
+        self.used_count = 0
+        self.mode = "uninitialized"
+
+    @property
+    def _entered(self) -> bool:
+        return self._enter_depth > 0
+
+    @property
+    def is_available(self) -> bool:
+        """Kiểm tra có ít nhất StealthySession hoặc StealthyFetcher khả dụng không."""
+        return self.session_cls is not None or self.fetcher_cls is not None
+
+    def _base_options(self) -> Dict[str, Any]:
+        opts: Dict[str, Any] = {
+            "headless": self.headless,
+            "disable_resources": self.disable_resources,
+            "network_idle": self.network_idle,
+            "google_search": True,
+            "timeout": self.timeout_ms,
+        }
+        opts.update(self.session_kwargs)
+        return opts
+
+    def _ensure_session(self) -> Any:
+        if self._session is not None:
+            return self._session
+        if self.session_cls is None:
+            return None
+        session = self.session_cls(**self._base_options())
+        start_fn = getattr(session, "start", None)
+        if callable(start_fn):
+            start_fn()
+        self._session = session
+        self.mode = "session"
+        logger.info("Initialized shared StealthySession browser instance for JS fallback.")
+        return self._session
+
+    def fetch(self, url: str, **kwargs: Any) -> Any:
+        """Tải trang qua 1 StealthySession dùng chung hoặc one-shot StealthyFetcher."""
+        if not self.is_available:
+            raise RuntimeError(
+                f"StealthySession/StealthyFetcher unavailable ({_SCRAPLING_STEALTH_IMPORT_ERROR})."
+            )
+
+        fetch_opts: Dict[str, Any] = {
+            "disable_resources": self.disable_resources,
+            "network_idle": self.network_idle,
+            "google_search": True,
+            "timeout": self.timeout_ms,
+            "wait": self.wait_ms,
+        }
+        fetch_opts.update(kwargs)
+
+        if self._entered and self.session_cls is not None:
+            try:
+                session = self._ensure_session()
+                if session is not None:
+                    resp = session.fetch(url, **fetch_opts)
+                    self.engaged = True
+                    self.used_count += 1
+                    return resp
+            except Exception as exc:
+                logger.warning(f"Shared StealthySession failed, falling back to StealthyFetcher: {exc}")
+
+        if self.fetcher_cls is not None:
+            self.mode = "one_shot" if self.mode == "uninitialized" else self.mode
+            one_shot_opts = self._base_options()
+            one_shot_opts["wait"] = self.wait_ms
+            one_shot_opts.update(kwargs)
+            resp = self.fetcher_cls.fetch(url, **one_shot_opts)
+            self.engaged = True
+            self.used_count += 1
+            return resp
+
+        # Fallback cuối nếu chỉ có session_cls nhưng ngoài context `with`
+        session = self._ensure_session()
+        resp = session.fetch(url, **fetch_opts)
+        self.engaged = True
+        self.used_count += 1
+        return resp
+
+    def get(self, url: str, **kwargs: Any) -> Any:
+        """Alias tương thích giao diện Fetcher.get."""
+        return self.fetch(url)
+
+    def close(self) -> None:
+        """Đóng StealthySession dùng chung nếu đã được khởi tạo."""
+        if self._session is not None:
+            try:
+                close_fn = getattr(self._session, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            finally:
+                self._session = None
+
+    def __enter__(self) -> "SharedStealthFetcher":
+        self._enter_depth += 1
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._enter_depth = max(0, self._enter_depth - 1)
+        if self._enter_depth == 0:
+            self.close()
+
+
+_ACTIVE_STEALTH_FETCHER: ContextVar[Optional[SharedStealthFetcher]] = ContextVar(
+    "bds_active_stealth_fetcher", default=None
+)
+
+
+@contextmanager
+def use_shared_stealth_fetcher(
+    stealth_fetcher: Optional[SharedStealthFetcher] = None,
+    **kwargs: Any,
+):
+    """Mở ngữ cảnh chia sẻ 1 phiên StealthySession cho toàn bộ chu kỳ cào/đồng bộ."""
+    shared = stealth_fetcher if stealth_fetcher is not None else SharedStealthFetcher(**kwargs)
+    with shared:
+        token = _ACTIVE_STEALTH_FETCHER.set(shared)
+        try:
+            yield shared
+        finally:
+            _ACTIVE_STEALTH_FETCHER.reset(token)
+
+
+def _http_get_once(
+    fetcher: Any,
+    url: str,
+    req_headers: Dict[str, str],
+    detect_js_challenge: bool = False,
+) -> Any:
+    """Thực thi 1 HTTP request qua fetcher chính và chuẩn hóa lỗi tạm thời / Challenge JS."""
     try:
         try:
-            response = fetcher.get(url, headers=req_headers, stealthy_headers=True, timeout=REQUEST_TIMEOUT)
+            response = fetcher.get(
+                url,
+                headers=req_headers,
+                stealthy_headers=True,
+                timeout=REQUEST_TIMEOUT,
+            )
         except TypeError as te:
             if "timeout" not in str(te):
                 raise
-            # Older fetcher versions without timeout argument
             response = fetcher.get(url, headers=req_headers, stealthy_headers=True)
     except Exception as e:
         logger.warning(f"Network error while requesting '{url}': {e}")
         raise RetryableHTTPError(f"Network failure for {url}: {e}") from e
 
-    status = getattr(response, "status", None) or getattr(response, "status_code", 200)
+    if detect_js_challenge and is_js_challenge_response(response):
+        raise _JSChallengeDetected(response)
 
+    status = _get_response_status(response)
     if status in RETRYABLE_STATUS:
         msg = f"HTTP {status} transient error received from '{url}'"
         logger.warning(msg)
@@ -698,6 +865,103 @@ def fetch_page_with_retry(
         logger.warning(f"HTTP {status} received from '{url}' (non-retryable client error).")
 
     return response
+
+
+@retry(
+    stop=stop_after_attempt(MAX_RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=1.0, min=2.0, max=20.0) + wait_random(0, 2.0),
+    retry=retry_if_exception_type(
+        (RetryableHTTPError, ConnectionError, TimeoutError, OSError)
+    ),
+    reraise=True,
+    before_sleep=_log_retry_attempt,
+)
+def _http_get_with_retry(
+    url: str,
+    fetcher: Any,
+    req_headers: Dict[str, str],
+    detect_js_challenge: bool = False,
+) -> Any:
+    return _http_get_once(
+        fetcher=fetcher,
+        url=url,
+        req_headers=req_headers,
+        detect_js_challenge=detect_js_challenge,
+    )
+
+
+def _resolve_stealth_fallback(
+    stealth_fetcher: Any = None,
+    fetcher_override: Any = None,
+    enable_stealth_fallback: Optional[bool] = None,
+) -> Optional[Any]:
+    """Xác định fallback StealthySession/StealthyFetcher phù hợp cho lần fetch."""
+    if enable_stealth_fallback is False:
+        return None
+
+    active = stealth_fetcher or _ACTIVE_STEALTH_FETCHER.get()
+    if active is not None:
+        return active
+
+    # Khi caller tự truyền mock/custom fetcher mà không bật fallback tường minh, giữ nguyên hành vi HTTP thuần
+    if enable_stealth_fallback is None and fetcher_override is not None:
+        return None
+
+    if StealthySession is None and StealthyFetcher is None:
+        return None
+    return SharedStealthFetcher()
+
+
+def _invoke_stealth_fallback(url: str, fallback: Any) -> Any:
+    """Thực thi tải trang bằng SharedStealthFetcher, StealthySession hoặc StealthyFetcher."""
+    if hasattr(fallback, "fetch"):
+        return fallback.fetch(url)
+    return fallback.get(url)
+
+
+def fetch_page_with_retry(
+    url: str,
+    headers: Optional[Dict[str, str]] = None,
+    fetcher_override: Any = None,
+    stealth_fetcher: Any = None,
+    enable_stealth_fallback: Optional[bool] = None,
+) -> Any:
+    """
+    Fetch a web page with retry on transient HTTP errors, and automatically
+    fall back to a shared StealthySession / StealthyFetcher when a JS challenge is returned.
+    """
+    fetcher = fetcher_override or Fetcher
+    if fetcher is None:
+        raise RuntimeError("Scrapling is not installed (pip install scrapling) and no fetcher was provided.")
+    req_headers = headers or get_random_headers()
+    fallback = _resolve_stealth_fallback(
+        stealth_fetcher=stealth_fetcher,
+        fetcher_override=fetcher_override,
+        enable_stealth_fallback=enable_stealth_fallback,
+    )
+
+    # Nếu phiên dùng chung đã được kích hoạt từ trước (do gặp Challenge JS), tái sử dụng ngay
+    if fallback is not None and getattr(fallback, "engaged", False) and getattr(fallback, "sticky", True):
+        logger.debug(f"Reusing active shared StealthySession for '{url}'.")
+        return _invoke_stealth_fallback(url, fallback)
+
+    try:
+        return _http_get_with_retry(
+            url=url,
+            fetcher=fetcher,
+            req_headers=req_headers,
+            detect_js_challenge=(fallback is not None),
+        )
+    except _JSChallengeDetected as challenge_exc:
+        if fallback is None:
+            return challenge_exc.response
+        logger.warning(f"JS challenge detected for '{url}'; switching to shared Stealthy fallback.")
+        return _invoke_stealth_fallback(url, fallback)
+    except RetryableHTTPError:
+        if fallback is not None and getattr(fallback, "is_available", True):
+            logger.warning(f"HTTP retries exhausted for '{url}'; trying shared Stealthy fallback.")
+            return _invoke_stealth_fallback(url, fallback)
+        raise
 
 
 # -----------------------------------------------------------------------------
@@ -827,9 +1091,31 @@ def fill_specs_with_desc(df: pd.DataFrame) -> pd.DataFrame:
 BLOCKED_MARKERS = (
     "just a moment",
     "cf-chl",
+    "__cf_chl",
+    "challenge-platform",
     "attention required",
     "enable javascript and cookies",
+    "checking your browser",
     "verify you are human",
+)
+JS_CHALLENGE_MARKERS = (
+    "just a moment",
+    "cf-chl",
+    "__cf_chl",
+    "challenge-platform",
+    "/cdn-cgi/challenge-platform",
+    "cf-browser-verification",
+    "enable javascript and cookies",
+    "checking your browser",
+    "attention required",
+    "verify you are human",
+    "ddos-guard",
+)
+_TARGET_CONTENT_MARKERS = (
+    "re__srp-list",
+    "re__card-full",
+    "re__pr-title",
+    "re__pr-specs-content-item",
 )
 REMOVED_MARKERS = (
     "tin đăng không tồn tại",
@@ -847,14 +1133,58 @@ def compute_fields_hash(parts: List[Any]) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:16]
 
 
+def _get_response_status(resp: Any) -> int:
+    """Lấy mã HTTP status chuẩn hóa từ các loại Response khác nhau."""
+    if resp is None:
+        return 0
+    status = getattr(resp, "status", None)
+    if status is None:
+        status = getattr(resp, "status_code", 200)
+    return int(status)
+
+
+def _extract_response_html(resp: Any) -> str:
+    """Trích xuất chuỗi HTML/văn bản thô từ Selector, Response hoặc Fetcher HTTP."""
+    if resp is None:
+        return ""
+    html = getattr(resp, "html_content", None)
+    if html:
+        return str(html)
+    body = getattr(resp, "body", None)
+    if isinstance(body, (bytes, bytearray)) and body:
+        return bytes(body).decode("utf-8", errors="ignore")
+    if isinstance(body, str) and body:
+        return body
+    text = getattr(resp, "text", None)
+    return str(text) if text else ""
+
+
+def is_js_challenge_response(resp: Any) -> bool:
+    """Phát hiện trang trả về Challenge JS (Cloudflare/WAF interstitial) cần trình duyệt thật."""
+    if resp is None:
+        return False
+    raw_html = _extract_response_html(resp).lower()
+    if any(marker in raw_html for marker in JS_CHALLENGE_MARKERS):
+        return True
+    status = _get_response_status(resp)
+    if status in (403, 429, 503):
+        has_target = any(m in raw_html for m in _TARGET_CONTENT_MARKERS)
+        if not has_target and (
+            not raw_html.strip()
+            or any(cue in raw_html for cue in ("<script", "cloudflare", "turnstile", "captcha", "challenge"))
+        ):
+            return True
+    return False
+
+
 def is_blocked_response(resp: Any) -> bool:
     """Kiểm tra response có bị chặn WAF/Cloudflare hoặc lỗi mạng không."""
     if resp is None:
         return True
-    status = getattr(resp, "status", None) or getattr(resp, "status_code", 200)
+    status = _get_response_status(resp)
     if status in (403, 429, 500, 502, 503, 504):
         return True
-    raw_text = str(getattr(resp, "text", "") or getattr(resp, "html_content", "") or "").lower()
+    raw_text = _extract_response_html(resp).lower()
     if any(marker in raw_text for marker in BLOCKED_MARKERS):
         return True
     return False
@@ -876,14 +1206,18 @@ def _normalize_listing_url(link: str) -> str:
 
 
 def extract_catalog_cards(
-    page: int = 1, fetcher: Any = None
+    page: int = 1,
+    fetcher: Any = None,
+    stealth_fetcher: Any = None,
 ) -> Tuple[List[Dict[str, Any]], bool]:
     """Quét trang danh sách, trả về (danh sách thẻ tin + card_hash, is_blocked)."""
     url = f"{BASE_URL}{f'/p{page}' if page > 1 else ''}{QUERY}"
     logger.info(f"Scanning catalog cards on page {page}: {url}")
 
     try:
-        resp = fetch_page_with_retry(url, fetcher_override=fetcher)
+        resp = fetch_page_with_retry(
+            url, fetcher_override=fetcher, stealth_fetcher=stealth_fetcher
+        )
     except Exception as exc:
         logger.warning(f"Catalog page {page} failed/blocked: {exc}")
         return [], True
@@ -957,17 +1291,23 @@ def extract_catalog_cards(
     return cards, False
 
 
-def verify_listing_status(url: str, fetcher: Any = None) -> str:
+def verify_listing_status(
+    url: str,
+    fetcher: Any = None,
+    stealth_fetcher: Any = None,
+) -> str:
     """Kiểm tra URL tin còn tồn tại ('active'), đã gỡ ('removed') hay bị chặn ('blocked')."""
     try:
-        resp = fetch_page_with_retry(url, fetcher_override=fetcher)
+        resp = fetch_page_with_retry(
+            url, fetcher_override=fetcher, stealth_fetcher=stealth_fetcher
+        )
     except Exception:
         return "blocked"
 
     if is_blocked_response(resp):
         return "blocked"
 
-    status = getattr(resp, "status", None) or getattr(resp, "status_code", 200)
+    status = _get_response_status(resp)
     if status in (404, 410):
         return "removed"
 
@@ -1022,7 +1362,11 @@ def get_listing_urls(page: int = 1, fetcher: Any = None) -> List[str]:
     return full_links
 
 
-def extract_property_details(url: str, fetcher: Any = None) -> Dict[str, Any]:
+def extract_property_details(
+    url: str,
+    fetcher: Any = None,
+    stealth_fetcher: Any = None,
+) -> Dict[str, Any]:
     """Extract property specifications from detail page with fault tolerance."""
     utc_timestamp = datetime.now(timezone.utc).isoformat()
     info: Dict[str, Any] = {
@@ -1050,8 +1394,14 @@ def extract_property_details(url: str, fetcher: Any = None) -> Dict[str, Any]:
         "crawled_at": utc_timestamp,  # Requirement 4: ISO-8601 UTC timestamp
     }
 
-    page = fetch_page_with_retry(url, fetcher_override=fetcher)
-    if page is None:
+    try:
+        page = fetch_page_with_retry(
+            url, fetcher_override=fetcher, stealth_fetcher=stealth_fetcher
+        )
+    except Exception as exc:
+        logger.warning(f"Failed/blocked fetching details for '{url}': {exc}")
+        return info
+    if page is None or is_blocked_response(page):
         return info
 
     # 1. Title
@@ -1201,90 +1551,92 @@ def crawl_pipeline(
         f"Output Parquet={parquet_file} | Delay range=[{min_delay}s, {max_delay}s]"
     )
 
+    stealth_ctx = use_shared_stealth_fetcher() if fetcher is None else nullcontext(None)
     try:
-        while stats.new_collected < target_samples and page <= max_pages and stop_reason is None:
-            try:
-                apply_rate_limit(min_delay, max_delay)
-                page_urls = get_listing_urls(page=page, fetcher=fetcher)
-            except Exception as e:
-                stats.failed_errors += 1
-                consecutive_bad_pages += 1
-                logger.error(f"Failed to fetch catalog page {page}: {e}. Skipping to next page.")
-                if consecutive_bad_pages >= max_bad_pages:
-                    stop_reason = f"{consecutive_bad_pages} consecutive catalog page failures"
-                    logger.warning(f"Halting crawler: {stop_reason} (network down or blocked).")
-                page += 1
-                continue
-
-            if not page_urls:
-                consecutive_bad_pages += 1
-                logger.info(f"Catalog page {page} returned 0 URLs. End of listings or anti-bot challenge.")
-                if consecutive_bad_pages >= max_bad_pages:
-                    stop_reason = f"{consecutive_bad_pages} consecutive empty catalog pages"
-                    break
-                page += 1
-                continue
-            consecutive_bad_pages = 0
-
-            for url in page_urls:
-                stats.total_scanned += 1
-
-                # Criterion 1: Incremental check & Early Stopping
-                if state.is_seen(url):
-                    consecutive_duplicates += 1
-                    stats.skipped_duplicates += 1
-                    threshold_str = str(early_stop_threshold) if early_stop_threshold > 0 else "disabled"
-                    logger.info(
-                        f"[DUPLICATE] Listing '{url}' already crawled. "
-                        f"Consecutive duplicate count: {consecutive_duplicates}/{threshold_str}"
-                    )
-
-                    if early_stop_threshold > 0 and consecutive_duplicates >= early_stop_threshold:
-                        logger.warning(
-                            f"🛑 EARLY STOPPING TRIGGERED: Reached {consecutive_duplicates} consecutive duplicates. "
-                            "No new listings found in recent feed. Halting crawler."
-                        )
-                        stop_reason = "early stopping (consecutive duplicates)"
-                        break
-                    continue
-
-                # Found a fresh listing -> Reset duplicate streak
-                consecutive_duplicates = 0
-
-                # Criterion 2: Per-listing error isolation
+        with stealth_ctx:
+            while stats.new_collected < target_samples and page <= max_pages and stop_reason is None:
                 try:
                     apply_rate_limit(min_delay, max_delay)
-                    details = extract_property_details(url=url, fetcher=fetcher)
+                    page_urls = get_listing_urls(page=page, fetcher=fetcher)
+                except Exception as e:
+                    stats.failed_errors += 1
+                    consecutive_bad_pages += 1
+                    logger.error(f"Failed to fetch catalog page {page}: {e}. Skipping to next page.")
+                    if consecutive_bad_pages >= max_bad_pages:
+                        stop_reason = f"{consecutive_bad_pages} consecutive catalog page failures"
+                        logger.warning(f"Halting crawler: {stop_reason} (network down or blocked).")
+                    page += 1
+                    continue
 
-                    if details and (pd.notna(details.get("Tiêu đề")) or pd.notna(details.get("Địa chỉ")) or pd.notna(details.get("Mô tả"))):
-                        records.append(details)
-                        state.mark_seen(url)
-                        stats.new_collected += 1
+                if not page_urls:
+                    consecutive_bad_pages += 1
+                    logger.info(f"Catalog page {page} returned 0 URLs. End of listings or anti-bot challenge.")
+                    if consecutive_bad_pages >= max_bad_pages:
+                        stop_reason = f"{consecutive_bad_pages} consecutive empty catalog pages"
+                        break
+                    page += 1
+                    continue
+                consecutive_bad_pages = 0
+
+                for url in page_urls:
+                    stats.total_scanned += 1
+
+                    # Criterion 1: Incremental check & Early Stopping
+                    if state.is_seen(url):
+                        consecutive_duplicates += 1
+                        stats.skipped_duplicates += 1
+                        threshold_str = str(early_stop_threshold) if early_stop_threshold > 0 else "disabled"
                         logger.info(
-                            f"[{stats.new_collected}/{target_samples}] Scraped: "
-                            f"{str(details.get('Tiêu đề', 'No Title'))[:45]}..."
+                            f"[DUPLICATE] Listing '{url}' already crawled. "
+                            f"Consecutive duplicate count: {consecutive_duplicates}/{threshold_str}"
                         )
-                    else:
-                        logger.warning(f"Empty details extracted for '{url}'.")
+
+                        if early_stop_threshold > 0 and consecutive_duplicates >= early_stop_threshold:
+                            logger.warning(
+                                f"🛑 EARLY STOPPING TRIGGERED: Reached {consecutive_duplicates} consecutive duplicates. "
+                                "No new listings found in recent feed. Halting crawler."
+                            )
+                            stop_reason = "early stopping (consecutive duplicates)"
+                            break
+                        continue
+
+                    # Found a fresh listing -> Reset duplicate streak
+                    consecutive_duplicates = 0
+
+                    # Criterion 2: Per-listing error isolation
+                    try:
+                        apply_rate_limit(min_delay, max_delay)
+                        details = extract_property_details(url=url, fetcher=fetcher)
+
+                        if details and (pd.notna(details.get("Tiêu đề")) or pd.notna(details.get("Địa chỉ")) or pd.notna(details.get("Mô tả"))):
+                            records.append(details)
+                            state.mark_seen(url)
+                            stats.new_collected += 1
+                            logger.info(
+                                f"[{stats.new_collected}/{target_samples}] Scraped: "
+                                f"{str(details.get('Tiêu đề', 'No Title'))[:45]}..."
+                            )
+                        else:
+                            logger.warning(f"Empty details extracted for '{url}'.")
+                            stats.failed_errors += 1
+
+                    except Exception as e:
+                        logger.error(f"Error extracting listing '{url}': {e}", exc_info=True)
                         stats.failed_errors += 1
 
-                except Exception as e:
-                    logger.error(f"Error extracting listing '{url}': {e}", exc_info=True)
-                    stats.failed_errors += 1
+                    # Periodic Checkpoint: Parquet file FIRST (atomic), state AFTER
+                    if stats.new_collected - last_flush_count >= batch_flush:
+                        if _write_parquet(records, parquet_file) is not None and state.save():
+                            last_flush_count = stats.new_collected
+                            logger.info(
+                                f"💾 Checkpoint saved: {len(records)} listings -> '{parquet_file}'."
+                            )
 
-                # Periodic Checkpoint: Parquet file FIRST (atomic), state AFTER
-                if stats.new_collected - last_flush_count >= batch_flush:
-                    if _write_parquet(records, parquet_file) is not None and state.save():
-                        last_flush_count = stats.new_collected
-                        logger.info(
-                            f"💾 Checkpoint saved: {len(records)} listings -> '{parquet_file}'."
-                        )
+                    if stats.new_collected >= target_samples:
+                        logger.info(f"Reached target sample count of {target_samples}. Stopping crawl.")
+                        break
 
-                if stats.new_collected >= target_samples:
-                    logger.info(f"Reached target sample count of {target_samples}. Stopping crawl.")
-                    break
-
-            page += 1
+                page += 1
 
         stop_reason = stop_reason or (
             "target reached" if stats.new_collected >= target_samples else "max pages reached"

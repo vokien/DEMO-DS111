@@ -1,4 +1,4 @@
-﻿# DEMO-DS111 — Dashboard Tư Vấn BĐS TP.HCM & Đồng Bộ Dữ Liệu 24h
+# DEMO-DS111 — Dashboard Tư Vấn BĐS TP.HCM & Đồng Bộ Dữ Liệu 24h
 
 Triển khai giao diện tĩnh [index.html](./index.html) (`consultant_dashboard_demo.html`) qua **GitHub Pages** kết hợp **GitHub Actions** cào & đồng bộ dữ liệu tự động mỗi 24 giờ từ `batdongsan.com.vn` (tái sử dụng `PTDL_11-2026/01_crawling`, `02_preprocessing`, và `04_modeling/kaggle_final/delivery/`).
 

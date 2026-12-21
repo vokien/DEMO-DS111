@@ -38,6 +38,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Install Scrapling browser dependencies
+        run: |
+          scrapling install
+          python -m patchright install chromium
+
       - name: Run 24h incremental crawl (Insert / Update / Delete)
         run: |
           python crawler/sync_listings.py \
