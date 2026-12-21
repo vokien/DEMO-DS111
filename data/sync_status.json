@@ -1,12 +1,19 @@
 {
-  "last_sync_utc": "2026-12-21T08:11:07.424773+00:00",
-  "status": "seeded",
+  "last_sync_utc": "2026-12-21T09:10:42.783213+00:00",
+  "status": "blocked_by_cloudflare",
   "added": 0,
   "updated": 0,
   "deleted": 0,
+  "added_ids": [],
+  "updated_ids": [],
+  "deleted_ids": [],
   "catalog_seen": 0,
   "verified_checked": 0,
+  "skipped_unsupported": 0,
   "active_count": 1839,
+  "stealth_fallback_used": true,
+  "stealth_requests": 1,
+  "stealth_mode": "session",
   "use_runtime_today": false,
-  "note": "Khởi tạo từ bộ dữ liệu sạch PTDL_11-2026 (1.839 tin · 24 quận/huyện)."
+  "note": "Cloudflare/HTTP 403 chặn truy cập từ runner; giữ nguyên toàn bộ dữ liệu cũ."
 }
