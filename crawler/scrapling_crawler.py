@@ -161,7 +161,6 @@ try:
             page = _ParserClass(resp_obj.text)
             setattr(page, "status", getattr(resp_obj, "status_code", 200))
             setattr(page, "status_code", getattr(resp_obj, "status_code", 200))
-            setattr(page, "text", getattr(resp_obj, "text", ""))
             setattr(page, "url", str(getattr(resp_obj, "url", url)))
             return page
 
